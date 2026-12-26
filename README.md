@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # TejasBoard — standalone build
 
 A local browser chess app backed by the TejasChess Stage 12 engine. It does not use Streamlit, custom components, npm, or remote JavaScript/CDN assets.
@@ -34,3 +35,7 @@ The UI exposes no personality controls. The server uses weight 50 and a 300cp ca
 ## Piece appearance
 
 The board uses a warm brown-and-cream board palette and 12 locally bundled, fully opaque SVG piece illustrations. The bot replies automatically after your move; choosing Black also makes TejasChess play White first. No remote assets are loaded.
+=======
+# MyChessEngine
+MyChessEngine
+>>>>>>> fca1ec5f5eb2d778390b645344f4efdceff0d8da
