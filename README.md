@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # TejasBoard — standalone build
 
 A local browser chess app backed by the TejasChess Stage 12 engine. It does not use Streamlit, custom components, npm, or remote JavaScript/CDN assets.
@@ -35,7 +34,18 @@ The UI exposes no personality controls. The server uses weight 50 and a 300cp ca
 ## Piece appearance
 
 The board uses a warm brown-and-cream board palette and 12 locally bundled, fully opaque SVG piece illustrations. The bot replies automatically after your move; choosing Black also makes TejasChess play White first. No remote assets are loaded.
-=======
-# MyChessEngine
-MyChessEngine
->>>>>>> fca1ec5f5eb2d778390b645344f4efdceff0d8da
+
+## Public deployment (Render)
+
+This build is configured for Render and other platforms that provide a `PORT` environment variable. The server binds to `0.0.0.0`, and `/health` is available as a health-check endpoint. `render.yaml` contains a starter Blueprint configuration.
+
+For a Render Web Service, use:
+
+- Runtime: Python
+- Build command: `pip install -r requirements.txt`
+- Start command: `python server.py`
+- Health check path: `/health`
+
+The server creates a separate server-side chess session for each browser using an HttpOnly, SameSite cookie. Game state is isolated between visitors. The engine/model is loaded once per server process, and engine searches are serialized because the search object is shared. Requests with oversized or malformed JSON bodies are rejected.
+
+Before announcing a public launch, test the deployed service with multiple separate browsers/devices. This app currently has no accounts, persistent game storage, distributed session store, or multi-instance coordination. Keep it to a single server instance until those are added. A free instance may sleep when idle and may have limited CPU for engine searches.
