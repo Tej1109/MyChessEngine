@@ -12,32 +12,17 @@ import time
 import argparse
 
 import chess
-from tejaschess_engine import TejasChessPersonalized
+from tejaschess_engine import TejasChess
 
 ROOT = Path(__file__).resolve().parent
 ENGINE_DEPTH = max(1, min(8, int(os.environ.get("ENGINE_DEPTH", "4"))))
-PERSONALITY_WEIGHT = 50.0
-LOSS_BUDGET_CP = 300.0
 SESSION_TTL_SECONDS = 6 * 60 * 60
 MAX_SESSIONS = 2000
 MAX_BODY_BYTES = 16 * 1024
 
-BOOK_PATH = ROOT / "tejas_personal_move_book.json"
-try:
-    USER_MOVE_BOOK = json.loads(BOOK_PATH.read_text(encoding="utf-8"))
-except Exception as exc:
-    print(f"[startup] Personal move book unavailable: {exc}")
-    USER_MOVE_BOOK = {}
-
-# One shared engine/model, serialized searches. Game state is never shared.
-engine = TejasChessPersonalized(
-    model_path=ROOT / "tejaschess_style_model.joblib",
-    personality_weight=PERSONALITY_WEIGHT,
-    loss_budget_cp=LOSS_BUDGET_CP,
-    candidate_depth=3,
-    top_k=20,
-    max_candidates=40,
-)
+# Runtime decisions use the search engine directly. Historical move memory and
+# the pairwise preference model are deliberately excluded from move selection.
+engine = TejasChess()
 engine_lock = threading.Lock()
 sessions_lock = threading.RLock()
 
@@ -132,9 +117,6 @@ def session_state(session):
             "resigned": session.resigned_by is not None, "status": status,
             "human_color": "white" if session.human_color else "black",
             "is_human_turn": board.turn == session.human_color,
-            "personal_book_positions": len(USER_MOVE_BOOK),
-            "personality_loaded": engine.style_model is not None,
-            "personality_error": engine.model_load_error,
         }
 
 class Handler(SimpleHTTPRequestHandler):
@@ -226,8 +208,19 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/undo":
                 with session.lock:
                     session.resigned_by = None
-                    if session.board.move_stack: session.board.pop()
-                    if session.board.move_stack: session.board.pop()
+                    board = session.board
+                    if board.move_stack:
+                        # If it is the human's turn, the bot just moved. Undo that
+                        # reply and, when present, the human move that prompted it.
+                        # If it is the bot's turn, only the human's pending move
+                        # exists and must be undone. This also handles a black human
+                        # undoing the bot's opening move without deleting extra plies.
+                        if board.turn == session.human_color:
+                            board.pop()  # bot's last move
+                            if board.move_stack and board.turn != session.human_color:
+                                board.pop()  # preceding human move, if any
+                        else:
+                            board.pop()  # human move; bot has not replied yet
                 return self._json({"ok": True, "state": session_state(session)}, session_id=sid)
 
             if path == "/api/reset":
@@ -260,33 +253,23 @@ class Handler(SimpleHTTPRequestHandler):
                             return self._json({"error": "Game is over"}, 400, sid)
                         if snapshot.turn == session.human_color:
                             return self._json({"error": "It is the human player’s turn."}, 400, sid)
-                    fen_key = " ".join(snapshot.fen().split()[:4])
-                    memory = USER_MOVE_BOOK.get(fen_key)
-                    memory_move = None
-                    if memory:
-                        for option in memory.get("moves", []):
-                            try: candidate = chess.Move.from_uci(option["uci"])
-                            except (ValueError, KeyError, TypeError): continue
-                            if candidate in snapshot.legal_moves:
-                                memory_move = candidate
-                                break
                     result = engine.choose_move(snapshot, depth=ENGINE_DEPTH, time_limit=10.0)
-                    move = memory_move or result.get("move")
+                    move = result.get("move")
                     with session.lock:
-                        if session.board.fen() != snapshot.fen():
+                        # FEN alone does not capture repetition history. Compare the
+                        # full move stack as well so a stale search cannot commit after
+                        # an undo/reset that happens to recreate the same FEN.
+                        if (session.board.fen() != snapshot.fen() or
+                                session.board.move_stack != snapshot.move_stack or
+                                session.human_color != (not snapshot.turn)):
                             return self._json({"error": "Position changed while engine was thinking"}, 409, sid)
                         if move is None or move not in session.board.legal_moves:
                             return self._json({"error": "Engine did not return a legal move"}, 500, sid)
                         san = session.board.san(move); session.board.push(move)
                 return self._json({"ok": True, "san": san, "engine": {
-                    "personality_applied": result.get("personality_applied", False),
-                    "baseline_move": result.get("baseline_move").uci() if result.get("baseline_move") else None,
                     "move": move.uci(), "depth": result.get("depth"), "score_cp": result.get("score_cp"),
-                    "personality_weight": PERSONALITY_WEIGHT, "loss_budget_cp": LOSS_BUDGET_CP,
-                    "candidate_count": result.get("candidate_count"),
-                    "personality_engine_loss_cp": result.get("personality_engine_loss_cp"),
-                    "used_personal_game_memory": memory_move is not None,
-                    "personal_memory_games": memory.get("games_seen", 0) if memory_move is not None else 0,
+                    "nodes": result.get("nodes"), "qnodes": result.get("qnodes"),
+                    "decision_mode": "search_with_positional_evaluation",
                 }, "state": session_state(session)}, session_id=sid)
 
             return self._json({"error": "Not found"}, 404, sid)
@@ -307,8 +290,7 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.daemon_threads = True
     print(f"TejasBoard listening on 0.0.0.0:{port}")
-    print(f"Personality weight: {PERSONALITY_WEIGHT}; loss window: {LOSS_BUDGET_CP} cp")
-    print(f"Personal game-memory positions: {len(USER_MOVE_BOOK):,}")
+    print("Decision mode: search with positional evaluation; no move-book or preference reranking")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

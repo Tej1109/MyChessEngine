@@ -9,10 +9,6 @@ from dataclasses import dataclass
 from typing import Optional
 import chess
 import chess.polyglot
-import joblib
-import numpy as np
-import pandas as pd
-from pathlib import Path
 
 MATE = 100_000
 INF = 200_000
@@ -245,6 +241,10 @@ class TejasChess:
         return best_score
 
     def search(self, board, max_depth=4, time_limit=None):
+        # Repetition and move-count draw rules depend on the path to this position,
+        # while the Polyglot key only describes the current board. Do not carry TT
+        # scores across root searches with potentially different histories.
+        self.tt.clear()
         self.nodes=self.qnodes=0
         self.start_time=time.monotonic()
         self.time_limit=time_limit
@@ -278,173 +278,11 @@ class TejasChess:
                 "nodes":self.nodes,"qnodes":self.qnodes,"pv":pv}
 
 
-STYLE_BASE_FEATURES = [
-    "is_capture", "gives_check", "is_castling", "center_destination",
-    "captured_value", "captures_queen", "opponent_checking_replies",
-    "opponent_capturing_replies", "destination_undefended_attacked",
-    "destination_attacked_after", "destination_defended_after",
-    "both_queens_after", "opponent_legal_moves_after"
-]
-STYLE_MODEL_FEATURES = ["delta_" + x for x in STYLE_BASE_FEATURES]
-STYLE_PIECE_VALUES = {chess.PAWN:1, chess.KNIGHT:3, chess.BISHOP:3,
-                      chess.ROOK:5, chess.QUEEN:9}
-STYLE_CENTER = {chess.D4,chess.E4,chess.D5,chess.E5,
-                chess.C4,chess.F4,chess.C5,chess.F5}
-
-def _style_features(board, move):
-    mover=board.turn
-    captured=board.piece_at(move.to_square)
-    if board.is_en_passant(move):
-        captured=chess.Piece(chess.PAWN,not mover)
-    gives_check=board.gives_check(move)
-    is_capture=board.is_capture(move)
-    is_castling=board.is_castling(move)
-    child=board.copy()
-    child.push(move)
-    replies=list(child.legal_moves)
-    opponent_caps=sum(child.is_capture(r) for r in replies)
-    opponent_checks=0
-    for reply in replies:
-        child.push(reply)
-        try: opponent_checks += int(child.is_check())
-        finally: child.pop()
-    attacked=child.is_attacked_by(not mover,move.to_square)
-    defended=child.is_attacked_by(mover,move.to_square)
-    return {
-        "is_capture":float(is_capture),
-        "gives_check":float(gives_check),
-        "is_castling":float(is_castling),
-        "center_destination":float(move.to_square in STYLE_CENTER),
-        "captured_value":float(STYLE_PIECE_VALUES.get(captured.piece_type,0) if captured else 0),
-        "captures_queen":float(bool(captured and captured.piece_type==chess.QUEEN)),
-        "opponent_checking_replies":float(opponent_checks),
-        "opponent_capturing_replies":float(opponent_caps),
-        "destination_undefended_attacked":float(bool(attacked and not defended)),
-        "destination_attacked_after":float(attacked),
-        "destination_defended_after":float(defended),
-        "both_queens_after":float(bool(child.pieces(chess.QUEEN,chess.WHITE) and child.pieces(chess.QUEEN,chess.BLACK))),
-        "opponent_legal_moves_after":float(len(replies))
-    }
-
-class TejasChessPersonalized(TejasChess):
-    def __init__(self, model_path=None, personality_weight=20.0,
-                 loss_budget_cp=15.0, candidate_depth=3,
-                 top_k=12, max_candidates=32, tt_size=300_000):
-        super().__init__(tt_size=tt_size)
-        self.personality_weight=float(personality_weight)
-        self.loss_budget_cp=float(loss_budget_cp)
-        self.candidate_depth=int(candidate_depth)
-        self.top_k=int(top_k)
-        self.max_candidates=int(max_candidates)
-        self.style_model=None
-        self.model_load_error=None
-        if model_path is None:
-            model_path=Path(__file__).with_name("tejaschess_style_model.joblib")
-        try:
-            self.style_model=joblib.load(str(model_path))
-            fitted=list(getattr(self.style_model,"feature_names_in_",[]))
-            if fitted and fitted!=STYLE_MODEL_FEATURES:
-                raise ValueError("Style-model feature order does not match engine feature schema.")
-        except Exception as exc:
-            self.model_load_error=repr(exc)
-            self.personality_weight=0.0
-
-    def _candidate_pool(self,board,baseline_move):
-        ranked=[]
-        evaluator=TejasChess()
-        for move in list(board.legal_moves):
-            child=board.copy(); child.push(move)
-            ranked.append((-float(evaluator.evaluate(child)),move))
-        ranked.sort(key=lambda x:x[0],reverse=True)
-        static_top=[m for _,m in ranked[:self.top_k]]
-        forcing=[m for m in board.legal_moves
-                 if board.is_capture(m) or m.promotion or board.gives_check(m)]
-        ordered=list(dict.fromkeys(static_top+forcing+([baseline_move] if baseline_move else [])))
-        selected=ordered[:self.max_candidates]
-        if baseline_move is not None and baseline_move not in selected:
-            selected[-1]=baseline_move
-        return selected
-
-    def _fixed_candidate_score(self,board,move):
-        child=board.copy(); child.push(move)
-        evaluator=TejasChess()
-        evaluator.start_time=time.monotonic()
-        evaluator.time_limit=None
-        evaluator.nodes=evaluator.qnodes=0
-        evaluator.pv_table=[[] for _ in range(MAX_PLY)]
-        return float(-evaluator.negamax(
-            child,max(0,self.candidate_depth-1),-INF,INF,1
-        ))
-
-    def choose_move(self,board,depth=4,time_limit=None):
-        # Weight zero is an exact pass-through to the validated baseline.
-        if self.personality_weight<=0 or self.style_model is None:
-            return super().choose_move(board,depth=depth,time_limit=time_limit)
-
-        baseline=super().choose_move(board,depth=depth,time_limit=time_limit)
-        baseline_move=baseline["move"]
-        if baseline_move is None or baseline_move not in list(board.legal_moves):
-            return baseline
-
-        candidates=self._candidate_pool(board,baseline_move)
-        scored=[]
-        for move in candidates:
-            scored.append({
-                "move":move,
-                "engine_cp":self._fixed_candidate_score(board,move),
-                "features":_style_features(board,move)
-            })
-        base=next((x for x in scored if x["move"]==baseline_move),None)
-        if base is None: return baseline
-
-        best_cp=max(x["engine_cp"] for x in scored)
-        # Personality is the decision-maker, not a tiny bonus on top of baseline.
-        # Keep a tactical safety envelope, then let learned preferences rank viable moves.
-        eligible=[x for x in scored if x["engine_cp"]>=best_cp-self.loss_budget_cp]
-        rows=[]
-        for item in eligible:
-            rows.append({
-                "delta_"+name:item["features"][name]-base["features"][name]
-                for name in STYLE_BASE_FEATURES
-            })
-        X=pd.DataFrame(rows,columns=STYLE_MODEL_FEATURES)
-        zero=pd.DataFrame([np.zeros(len(STYLE_MODEL_FEATURES))],columns=STYLE_MODEL_FEATURES)
-        baseline_utility=float(self.style_model.decision_function(zero)[0])
-        utilities=self.style_model.decision_function(X)-baseline_utility
-        for item,utility in zip(eligible,utilities):
-            item["style_utility"]=float(utility)
-            # 50 is now meaningful; engine score is a safety/tie-break signal.
-            item["combined_score"]=self.personality_weight*float(utility) + 0.12*(item["engine_cp"]-best_cp)
-
-        selected=max(eligible,key=lambda x:(x["combined_score"],x["engine_cp"]))
-        result=dict(baseline)
-        result.update({
-            "move":selected["move"],
-            "personality_applied":selected["move"]!=baseline_move,
-            "baseline_move":baseline_move,
-            "personality_weight":self.personality_weight,
-            "loss_budget_cp":self.loss_budget_cp,
-            "candidate_count":len(candidates),
-            "eligible_candidate_count":len(eligible),
-            "candidate_score_cp":selected["engine_cp"],
-            "candidate_best_score_cp":best_cp,
-            "personality_engine_loss_cp":best_cp-selected["engine_cp"],
-            "style_utility":selected["style_utility"],
-            "personality_decision":"style-first-within-safety-window"
-        })
-        return result
-
-
 def uci_loop():
-    engine=TejasChessPersonalized()
+    engine=TejasChess()
     board=chess.Board()
     print("id name TejasChess 1.0",flush=True)
     print("id author TejasChess Project",flush=True)
-    print("option name PersonalityWeight type spin default 20 min 0 max 50",flush=True)
-    print("option name LossBudgetCP type spin default 15 min 0 max 100",flush=True)
-    print("option name CandidateDepth type spin default 3 min 2 max 5",flush=True)
-    print("option name TopK type spin default 12 min 4 max 30",flush=True)
-    print("option name MaxCandidates type spin default 32 min 8 max 48",flush=True)
     print("uciok",flush=True)
     while True:
         line=sys.stdin.readline()
@@ -455,11 +293,6 @@ def uci_loop():
         if cmd=="uci":
             print("id name TejasChess 1.0",flush=True)
             print("id author TejasChess Project",flush=True)
-            print("option name PersonalityWeight type spin default 20 min 0 max 50",flush=True)
-            print("option name LossBudgetCP type spin default 15 min 0 max 100",flush=True)
-            print("option name CandidateDepth type spin default 3 min 2 max 5",flush=True)
-            print("option name TopK type spin default 12 min 4 max 30",flush=True)
-            print("option name MaxCandidates type spin default 32 min 8 max 48",flush=True)
             print("uciok",flush=True)
         elif cmd=="isready": print("readyok",flush=True)
         elif cmd=="ucinewgame": board=chess.Board(); engine.tt.clear()
@@ -469,17 +302,7 @@ def uci_loop():
                 vi=parts.index("value")
                 option_name=" ".join(parts[ni:vi]).lower()
                 option_value=" ".join(parts[vi+1:])
-                if option_name=="personalityweight":
-                    engine.personality_weight=float(option_value)
-                elif option_name=="lossbudgetcp":
-                    engine.loss_budget_cp=float(option_value)
-                elif option_name=="candidatedepth":
-                    engine.candidate_depth=max(2,min(5,int(option_value)))
-                elif option_name=="topk":
-                    engine.top_k=max(4,min(30,int(option_value)))
-                elif option_name=="maxcandidates":
-                    engine.max_candidates=max(8,min(48,int(option_value)))
-                print(f"info string set {option_name} = {option_value}",flush=True)
+                print(f"info string unsupported option: {option_name}",flush=True)
             except Exception as e:
                 print(f"info string setoption error: {e}",flush=True)
         elif cmd=="position":
@@ -504,13 +327,8 @@ def uci_loop():
             t=time.monotonic()
             result=engine.choose_move(board,depth,movetime)
             move=result["move"]; score=result["score_cp"]; pv=result["pv"]
-            if result.get("personality_applied",False):
-                score=int(result.get("candidate_score_cp",score))
-                pv=[move]
             elapsed=int((time.monotonic()-t)*1000)
             print(f"info depth {result['depth']} score cp {score} nodes {result['nodes']} time {elapsed} pv {' '.join(m.uci() for m in pv)}")
-            if "personality_applied" in result:
-                print(f"info string personality applied={result['personality_applied']} candidates={result['candidate_count']} eligible={result['eligible_candidate_count']} loss_cp={result['personality_engine_loss_cp']:.1f}")
             print(f"bestmove {move.uci() if move else '0000'}",flush=True)
         elif cmd=="quit": break
         elif cmd=="stop":
@@ -525,7 +343,7 @@ def main():
     args=ap.parse_args()
     if args.uci: uci_loop(); return
     board=chess.Board(args.fen) if args.fen else chess.Board()
-    e=TejasChessPersonalized(); r=e.choose_move(board,args.depth)
+    e=TejasChess(); r=e.choose_move(board,args.depth)
     print("Position:",board.fen())
     print("Move:",board.san(r["move"]) if r["move"] else "none")
     print("UCI:",r["move"].uci() if r["move"] else "none")

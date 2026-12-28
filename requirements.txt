@@ -1,5 +1,1 @@
 python-chess>=1.999,<2.0
-numpy
-pandas
-scikit-learn==1.6.1
-joblib
