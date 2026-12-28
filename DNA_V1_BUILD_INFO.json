@@ -1,0 +1,14 @@
+{
+  "engine": "TejasChess",
+  "version": "DNA v1",
+  "base_version": "v0.4.2",
+  "dna_schema": "tejaschess-dna-v1",
+  "training_games": 2000,
+  "decision_positions": 56110,
+  "heldout_auc": 0.8584333035406337,
+  "dna_scale": 18.0,
+  "dna_max_cp": 120.0,
+  "search": "Original v0.4.2 search preserved",
+  "stockfish_runtime_dependency": false,
+  "status": "Prototype build; smoke tests executed"
+}
