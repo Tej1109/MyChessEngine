@@ -174,6 +174,19 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/health":
             return self._json({"ok": True, "engine_loaded": engine is not None})
+        if path == "/api/diagnostics":
+            import tejaschess_engine as engine_module
+            return self._json({
+                "dna_version": getattr(
+                    engine_module, "TEJAS_DNA_VERSION", "NOT_LOADED"
+                ),
+                "evaluator": engine.evaluate_white.__name__,
+                "engine_module": engine_module.__file__,
+                "render_commit": os.environ.get(
+                    "RENDER_GIT_COMMIT", "UNKNOWN"
+                ),
+                "engine_depth": ENGINE_DEPTH
+            })
         if path == "/api/state":
             sid, session = self._session()
             return self._json(session_state(session), session_id=sid)
